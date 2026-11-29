@@ -10,6 +10,17 @@ Major changes between versions 2 and 3
 - Even in loose mode, DSA keys must be 1024, 2048, or 3072 bits (earlier this was looser)
 - The interface (API) is exactly the same
 
+Key policies
+------------
+
+Key acceptance is controlled by tiered key policies, selected with the ``policy`` keyword:
+
+- ``policy="default"`` (the default): rejects all DSA (``ssh-dss``) keys and RSA keys shorter than 2048 bits. ECDSA, ed25519 and security keys are unaffected.
+- ``policy="compatibility"``: identical to the legacy ``strict=True`` mode — DSA keys are accepted only at exactly 1024 bits, and RSA keys must be at least 1024 bits.
+- ``policy="loose"``: identical to the legacy ``strict=False`` mode — tries to allow all keys OpenSSH accepts, including highly insecure ones.
+
+The legacy ``strict=True`` / ``strict=False`` keyword still works and maps to the compatibility/loose policies respectively, but emits a ``DeprecationWarning``. It cannot be combined with ``policy``.
+
 
 Usage
 -----
@@ -40,7 +51,7 @@ Usage:
   ssh = SSHKey("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAYQCxO38tKAJXIs9ivPxt7AY"
         "dfybgtAR1ow3Qkb9GPQ6wkFHQqcFDe6faKCxH6iDRteo4D8L8B"
         "xwzN42uZSB0nfmjkIxFTcEU3mFSXEbWByg78aoddMrAAjatyrh"
-        "H1pON6P0= ojarva@ojar-laptop", strict=True)
+        "H1pON6P0= ojarva@ojar-laptop", policy="default")
   try:
       ssh.parse()
   except InvalidKeyError as err:
@@ -66,18 +77,45 @@ Parsing of `authorized_keys` files:
   import os
   from sshpubkeys import AuthorizedKeysFile
   f = open(os.environ["HOME"] + "/.ssh/authorized_keys", "r")
-  key_file = AuthorizedKeysFile(f, strict=False)
+  key_file = AuthorizedKeysFile(f, policy="default")
 
   for key in key_file.keys:
       print(key.key_type, key.bits, key.hash_sha512())
+
+With a tiered policy, lines rejected by the policy do not invalidate the
+whole file. Each rejection is recorded per-line in
+``key_file.rejected_lines`` as a ``RejectedLine`` instance, carrying the
+1-indexed ``line_number`` in the original file, the verbatim ``raw_line``
+and the ``error`` exception (``reason`` gives the human-readable message).
+Comment and empty lines are kept verbatim in ``key_file.comment_lines``
+and ``key_file.empty_lines``. The deprecated ``strict=`` keyword keeps the
+old behavior where the first invalid line raises an exception.
+
+Auditing and cleaning an `authorized_keys` file from the command line
+----------------------------------------------------------------------
+
+The ``sshpubkeys-audit`` console script audits an existing file against a
+policy and writes a new file containing only the compliant lines. The
+original file is never modified, and comments, empty lines and options
+are copied verbatim:
+
+::
+
+  sshpubkeys-audit --policy default ~/.ssh/authorized_keys ~/.ssh/authorized_keys.clean
+
+Each rejected line is printed with its line number and rejection reason.
+Exit code is 0 when every key line is compliant, 1 when at least one line
+was rejected, and 2 on usage or I/O errors. Use ``--force`` to overwrite
+an existing output file; the output path must differ from the input path.
 
 
 Options
 -------
 
-Set options in constructor as a keywords (i.e., `SSHKey(None, strict=False)`)
+Set options in constructor as a keywords (i.e., `SSHKey(None, policy="loose")`)
 
-- strict: defaults to True. Disallows keys OpenSSH's ssh-keygen refuses to create. For instance, this includes DSA keys where length != 1024 bits and RSA keys shorter than 1024-bit. If set to False, tries to allow all keys OpenSSH accepts, including highly insecure 1-bit DSA keys.
+- policy: defaults to "default". Selects a key policy — see `Key policies`_ above. A custom KeyPolicy instance is also accepted.
+- strict: deprecated. Maps to policy="compatibility" (strict=True, also the old default) or policy="loose" (strict=False), and emits a DeprecationWarning. Cannot be combined with policy.
 - skip_option_parsing: if set to True, options string is not parsed (ssh.options_raw is populated, but ssh.options is not).
 - disallow_options: if set to True, options are not allowed and it will raise an
   InvalidOptionsError.
@@ -87,7 +125,8 @@ Exceptions
 
 - NotImplementedError if invalid ecdsa curve or unknown key type is encountered.
 - InvalidKeyError if any other error is encountered:
-    - TooShortKeyError if key is too short (<768 bits for RSA, <1024 for DSA, <256 for ED25519)
+    - KeyTypeDisallowedError if the key type is disallowed by the active policy (DSA keys in the default policy).
+    - TooShortKeyError if key is too short (<2048 bits for RSA in the default policy, <1024 in compatibility/loose, <256 for ED25519)
     - TooLongKeyError if key is too long (>16384 for RSA, >1024 for DSA, >256 for ED25519)
     - InvalidTypeError if key type ("ssh-rsa" in above example) does not match to what is included in base64 encoded data.
     - MalformedDataError if decoding and extracting the data fails.

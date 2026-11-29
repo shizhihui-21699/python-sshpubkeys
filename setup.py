@@ -30,6 +30,11 @@ setup(
     ],
     keywords='ssh pubkey public key openssh ssh-rsa ssh-dss ssh-ed25519',
     packages=["sshpubkeys"],
+    entry_points={
+        "console_scripts": [
+            "sshpubkeys-audit=sshpubkeys.cli:main",
+        ],
+    },
     test_suite="tests",
     python_requires='>=3',
     install_requires=['cryptography>=2.5'],

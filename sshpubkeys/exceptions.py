@@ -46,6 +46,14 @@ class InvalidTypeError(InvalidTypeException):
     """Key type is invalid or unrecognized."""
 
 
+class KeyTypeDisallowedException(InvalidKeyError):
+    """Key type is disallowed by the active key policy (for example, DSA keys in the default policy)."""
+
+
+class KeyTypeDisallowedError(KeyTypeDisallowedException):
+    """Key type is disallowed by the active key policy (for example, DSA keys in the default policy)."""
+
+
 class MalformedDataException(InvalidKeyError):
     """The key is invalid - unable to parse the data. The data may be corrupted, truncated, or includes extra content that is not allowed."""
 

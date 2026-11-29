@@ -15,7 +15,8 @@ print(ssh_key.bits)"""
 
 from .exceptions import (
     InvalidKeyError, InvalidKeyLengthError, InvalidOptionNameError, InvalidOptionsError, InvalidTypeError,
-    MalformedDataError, MissingMandatoryOptionValueError, TooLongKeyError, TooShortKeyError, UnknownOptionNameError
+    KeyTypeDisallowedError, MalformedDataError, MissingMandatoryOptionValueError, TooLongKeyError,
+    TooShortKeyError, UnknownOptionNameError
 )
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
@@ -33,7 +34,75 @@ import struct
 import sys
 import warnings
 
-__all__ = ["AuthorizedKeysFile", "SSHKey"]
+__all__ = ["AuthorizedKeysFile", "KeyPolicy", "KEY_POLICIES", "RejectedLine", "SSHKey"]
+
+
+class KeyPolicy:
+    """Key acceptance policy.
+
+    A policy describes which key types are accepted and what length limits
+    are enforced for RSA and DSA keys. Three named policies are available:
+
+    - "default": recommended policy. Rejects DSA keys entirely and requires
+      RSA keys to be at least 2048 bits.
+    - "compatibility": equals the legacy strict mode (DSA only at exactly
+      1024 bits, RSA from 1024 bits).
+    - "loose": accepts everything OpenSSH accepts, including highly
+      insecure keys. Equals the legacy non-strict mode.
+    """
+
+    DEFAULT = "default"
+    COMPATIBILITY = "compatibility"
+    LOOSE = "loose"
+
+    def __init__(self, name, rsa_min, rsa_max, dsa_min, dsa_max, strict_options):  # pylint:disable=too-many-arguments
+        self.name = name
+        self.rsa_min = rsa_min
+        self.rsa_max = rsa_max
+        self.dsa_min = dsa_min
+        self.dsa_max = dsa_max
+        # In legacy terms, strict mode also restricts the recognized option names.
+        self.strict_options = strict_options
+
+    @property
+    def dsa_disallowed(self):
+        """True if DSA keys are rejected regardless of their length."""
+        return self.dsa_min is None
+
+    def __repr__(self):
+        return f"KeyPolicy({self.name!r})"
+
+
+KEY_POLICIES = {
+    KeyPolicy.DEFAULT: KeyPolicy(
+        name=KeyPolicy.DEFAULT, rsa_min=2048, rsa_max=16384, dsa_min=None, dsa_max=None, strict_options=True
+    ),
+    KeyPolicy.COMPATIBILITY: KeyPolicy(
+        name=KeyPolicy.COMPATIBILITY, rsa_min=1024, rsa_max=16384, dsa_min=1024, dsa_max=1024, strict_options=True
+    ),
+    KeyPolicy.LOOSE: KeyPolicy(
+        name=KeyPolicy.LOOSE, rsa_min=768, rsa_max=16384, dsa_min=1, dsa_max=3072, strict_options=False
+    ),
+}
+
+
+class RejectedLine:
+    """A non-comment line in an authorized_keys file rejected by the active policy.
+
+    line_number is 1-indexed and refers to the line in the original file."""
+
+    def __init__(self, line_number, raw_line, error):
+        self.line_number = line_number
+        self.raw_line = raw_line
+        self.error = error
+
+    @property
+    def reason(self):
+        """Human-readable rejection reason."""
+        return str(self.error)
+
+    def __repr__(self):
+        return f"RejectedLine(line_number={self.line_number!r}, reason={self.reason!r})"
 
 
 class _ECVerifyingKey:
@@ -84,33 +153,67 @@ class _ECVerifyingKey:
 class AuthorizedKeysFile:  # pylint:disable=too-few-public-methods
     """Represents a full authorized_keys file.
 
-    Comments and empty lines are ignored."""
+    Comments and empty lines are ignored when parsing keys, but their raw
+    content is retained in self.comment_lines and self.empty_lines, keyed by
+    1-indexed line number.
+
+    With a tiered key policy (the default), a line rejected by the policy
+    does not invalidate the whole file. Rejected lines are recorded in
+    self.rejected_lines as RejectedLine instances with the original line
+    number and rejection reason.
+
+    With the deprecated strict= keyword, behavior is unchanged from earlier
+    versions: the first invalid line raises the original exception, and a
+    DeprecationWarning is emitted.
+    """
 
     def __init__(self, file_obj, **kwargs):
         self.keys = []
+        self.rejected_lines = []
+        self.comment_lines = {}
+        self.empty_lines = {}
         self.parse(file_obj, **kwargs)
 
     def parse(self, file_obj, **kwargs):
-        for line in file_obj:
-            line = line.strip()
+        legacy_mode = "strict" in kwargs
+        for line_number, raw_line in enumerate(file_obj, start=1):
+            line = raw_line.strip()
             if not line:
+                self.empty_lines[line_number] = raw_line
                 continue
             if line.startswith("#"):
+                self.comment_lines[line_number] = raw_line
                 continue
             ssh_key = SSHKey(line, **kwargs)
-            ssh_key.parse()
+            try:
+                ssh_key.parse()
+            except (InvalidKeyError, NotImplementedError) as ex:
+                if legacy_mode:
+                    raise
+                self.rejected_lines.append(RejectedLine(line_number, raw_line, ex))
+                continue
             self.keys.append(ssh_key)
 
 
 class SSHKey:  # pylint:disable=too-many-instance-attributes
     """Represents a single SSH keypair.
 
-    ssh_key = SSHKey(key_data, strict=True)
+    ssh_key = SSHKey(key_data, policy="default")
     ssh_key.parse()
 
-    strict=True (default) only allows keys ssh-keygen generates. Setting strict mode to false allows
-    all keys OpenSSH actually accepts, including highly insecure ones. For example, OpenSSH accepts
-    512-bit DSA keys and 64-bit RSA keys which are highly insecure."""
+    Key acceptance is controlled by tiered key policies:
+
+    - policy="default" (default): rejects DSA keys and RSA keys shorter
+      than 2048 bits.
+    - policy="compatibility": identical to the legacy strict=True mode.
+    - policy="loose": identical to the legacy strict=False mode, and
+      allows all keys OpenSSH actually accepts, including highly insecure
+      ones. For example, OpenSSH accepts 512-bit DSA keys and 64-bit RSA
+      keys which are highly insecure.
+
+    The legacy strict=True/strict=False keyword still works and maps to
+    the compatibility/loose policies respectively, but emits a
+    DeprecationWarning. It cannot be combined with policy=."""
 
     DSA_MIN_LENGTH_STRICT = 1024
     DSA_MAX_LENGTH_STRICT = 1024
@@ -174,7 +277,9 @@ class SSHKey:  # pylint:disable=too-many-instance-attributes
         self.options = None
         self.options_raw = None
         self.key_type = None
-        self.strict_mode = bool(kwargs.get("strict", True))
+        self.policy = self._resolve_policy(kwargs)
+        # Kept for backwards compatibility. True for default/compatibility policies.
+        self.strict_mode = self.policy.strict_options
         self.skip_option_parsing = bool(kwargs.get("skip_option_parsing", False))
         self.disallow_options = bool(kwargs.get("disallow_options", False))
         if keydata:
@@ -182,6 +287,29 @@ class SSHKey:  # pylint:disable=too-many-instance-attributes
                 self.parse(keydata)
             except (InvalidKeyError, NotImplementedError):
                 pass
+
+    @staticmethod
+    def _resolve_policy(kwargs):
+        if "strict" in kwargs:
+            if "policy" in kwargs:
+                raise ValueError("strict and policy cannot be used together. Use policy instead of strict.")
+            strict = bool(kwargs.pop("strict"))
+            warnings.warn(
+                "strict is deprecated, use policy='compatibility' (strict=True) or policy='loose' "
+                "(strict=False) instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            return KEY_POLICIES[KeyPolicy.COMPATIBILITY if strict else KeyPolicy.LOOSE]
+        policy = kwargs.pop("policy", KeyPolicy.DEFAULT)
+        if isinstance(policy, KeyPolicy):
+            return policy
+        try:
+            return KEY_POLICIES[policy]
+        except KeyError as ex:
+            raise ValueError(
+                f"Unknown key policy {policy!r}. Valid policies: {', '.join(sorted(KEY_POLICIES))}."
+            ) from ex
 
     def __str__(self):
         return f"Key type: {self.key_type.decode()}, bits: {self.bits}, options: {self.options}"
@@ -320,7 +448,7 @@ class SSHKey:  # pylint:disable=too-many-instance-attributes
                 opt_value = True
             if " " in opt_name or not self.OPTION_NAME_RE.match(opt_name):
                 raise InvalidOptionNameError(f"{opt_name} is not a valid option name.")
-            if self.strict_mode:
+            if self.policy.strict_options:
                 for valid_opt_name, value_required in self.OPTIONS_SPEC:
                     if opt_name.lower() == valid_opt_name:
                         if value_required and opt_value is True:
@@ -362,12 +490,8 @@ class SSHKey:  # pylint:disable=too-many-instance-attributes
         self.rsa = RSAPublicNumbers(unpacked_e, unpacked_n).public_key(default_backend())
         self.bits = self.rsa.key_size
 
-        if self.strict_mode:
-            min_length = self.RSA_MIN_LENGTH_STRICT
-            max_length = self.RSA_MAX_LENGTH_STRICT
-        else:
-            min_length = self.RSA_MIN_LENGTH_LOOSE
-            max_length = self.RSA_MAX_LENGTH_LOOSE
+        min_length = self.policy.rsa_min
+        max_length = self.policy.rsa_max
         if self.bits < min_length:
             raise TooShortKeyError(
                 f"{self.key_type.decode()} key data can not be shorter than {min_length} bits (was {self.bits})"
@@ -390,12 +514,12 @@ class SSHKey:  # pylint:disable=too-many-instance-attributes
         p_bits = self._bits_in_number(data_fields["p"])
         if q_bits != self.DSA_N_LENGTH:
             raise InvalidKeyError(f"Incorrect DSA key parameters: bits(p)={self.bits}, q={q_bits}")
-        if self.strict_mode:
-            min_length = self.DSA_MIN_LENGTH_STRICT
-            max_length = self.DSA_MAX_LENGTH_STRICT
-        else:
-            min_length = self.DSA_MIN_LENGTH_LOOSE
-            max_length = self.DSA_MAX_LENGTH_LOOSE
+        if self.policy.dsa_disallowed:
+            raise KeyTypeDisallowedError(
+                f"{self.key_type.decode()} keys are disallowed by the {self.policy.name!r} key policy"
+            )
+        min_length = self.policy.dsa_min
+        max_length = self.policy.dsa_max
         if p_bits < min_length:
             raise TooShortKeyError(f"{self.key_type.decode()} key can not be shorter than {min_length} bits (was {p_bits})")
         if p_bits > max_length:

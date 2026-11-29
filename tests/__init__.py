@@ -11,6 +11,8 @@ from .invalid_options import options as list_of_invalid_options
 from .valid_keys import keys as list_of_valid_keys
 from .valid_keys_rfc4716 import keys as list_of_valid_keys_rfc4716
 from .valid_options import options as list_of_valid_options
+from .test_key_policies import TestAuthorizedKeysFileAudit, TestDeprecatedStrictKeyword, TestKeyPolicies
+from .test_cli import TestAuditCli
 from sshpubkeys import AuthorizedKeysFile, InvalidOptionsError, SSHKey
 
 import sys
@@ -80,19 +82,33 @@ class TestOptions(unittest.TestCase):
 
 class TestAuthorizedKeys(unittest.TestCase):
     def check_valid_file(self, file_str, valid_keys_count):
+        # Compatibility policy has the same key acceptance set as the legacy
+        # default (strict=True) these tests were written for.
         file_obj = StringIO(file_str)
-        key_file = AuthorizedKeysFile(file_obj)
+        key_file = AuthorizedKeysFile(file_obj, policy="compatibility")
         for item in key_file.keys:
             self.assertIsInstance(item, SSHKey)
         self.assertEqual(len(key_file.keys), valid_keys_count)
+        self.assertEqual(key_file.rejected_lines, [])
 
     def check_invalid_file(self, file_str, expected_error):
+        # With tiered policies, bad lines are recorded per-line instead of
+        # failing the whole file. Every key line in these fixtures is invalid.
         file_obj = StringIO(file_str)
-        self.assertRaises(expected_error, AuthorizedKeysFile, file_obj)
+        key_file = AuthorizedKeysFile(file_obj)
+        self.assertEqual(key_file.keys, [])
+        self.assertNotEqual(key_file.rejected_lines, [])
+        self.assertTrue(
+            any(isinstance(item.error, expected_error) for item in key_file.rejected_lines),
+            f"no line rejected with {expected_error.__name__}: "
+            f"{[(item.line_number, type(item.error).__name__) for item in key_file.rejected_lines]}",
+        )
 
     def test_disallow_options(self):
         file_obj = StringIO("""command="dump /home",no-pty,no-port-forwarding """ + DEFAULT_KEY)
-        self.assertRaises(InvalidOptionsError, AuthorizedKeysFile, file_obj, disallow_options=True)
+        key_file = AuthorizedKeysFile(file_obj, disallow_options=True)
+        self.assertEqual(len(key_file.rejected_lines), 1)
+        self.assertIsInstance(key_file.rejected_lines[0].error, InvalidOptionsError)
         file_obj.seek(0)
         key_file = AuthorizedKeysFile(file_obj)
         self.assertEqual(len(key_file.keys), 1)
